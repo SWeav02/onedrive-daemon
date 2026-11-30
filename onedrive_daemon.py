@@ -94,7 +94,8 @@ def load_settings() -> dict:
         send_notification(
             "OneDrive Daemon Error",
             "Configuration missing. Run ./install.sh to configure onedrive_url.",
-            urgency="critical"
+            urgency="critical",
+            track_open=False,
         )
         sys.exit(1)
     url = normalize_onedrive_url(raw_url)
@@ -140,15 +141,67 @@ def load_settings() -> dict:
     }
 
 
-def send_notification(summary: str, body: str, urgency: str = "normal"):
-    """Sends a native desktop notification via notify-send."""
+_active_banner_proc: subprocess.Popen | None = None
+_notify_send_supports_wait: bool | None = None
+
+
+def _check_notify_send_wait_support() -> bool:
+    """Checks whether the installed notify-send binary supports --wait (-w)."""
+    global _notify_send_supports_wait
+    if _notify_send_supports_wait is None:
+        try:
+            res = subprocess.run(
+                ["notify-send", "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            _notify_send_supports_wait = "--wait" in (res.stdout + res.stderr)
+        except Exception:
+            _notify_send_supports_wait = False
+    return _notify_send_supports_wait
+
+
+def send_notification(
+    summary: str,
+    body: str,
+    urgency: str = "normal",
+    track_open: bool | None = None,
+) -> bool:
+    """
+    Sends a native desktop notification via notify-send.
+
+    When track_open is True (default for critical notifications), keeps a
+    background `notify-send -w` watcher so only one banner can be open at a
+    time; if the previous banner has not been closed yet, a new one is not made.
+    Returns True if a notification was sent, False if suppressed or failed.
+    """
+    global _active_banner_proc
+
+    if track_open is None:
+        track_open = urgency == "critical"
+
     try:
+        if track_open:
+            if _active_banner_proc is not None and _active_banner_proc.poll() is None:
+                return False
+
+            if _check_notify_send_wait_support():
+                _active_banner_proc = subprocess.Popen(
+                    ["notify-send", "-w", "-u", urgency, "-a", "OneDrive Daemon", summary, body],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+
         subprocess.run(
             ["notify-send", "-u", urgency, "-a", "OneDrive Daemon", summary, body],
-            check=False
+            check=False,
         )
+        return True
     except Exception as e:
         print(f"[!] Notification error: {e}", file=sys.stderr)
+        return False
 
 
 # Load global settings
@@ -385,6 +438,18 @@ def start_mount_process() -> subprocess.Popen:
     return subprocess.Popen(cmd)
 
 
+def ensure_authenticated():
+    """Ensures valid credentials exist, retrying interactive refresh until successful."""
+    while not is_authenticated():
+        try:
+            refresh_cookies()
+            return
+        except Exception as e:
+            print(f"[!] Authentication refresh failed: {e}", file=sys.stderr)
+            print("[*] Retrying authentication in 10 seconds...")
+            time.sleep(10)
+
+
 def main():
     print(f"[*] OneDrive Daemon starting...")
     print(f"[*] Remote name:     {REMOTE_NAME}")
@@ -397,6 +462,8 @@ def main():
 
     def handle_exit(signum, frame):
         print("\n[*] Terminating daemon, unmounting...")
+        if _active_banner_proc and _active_banner_proc.poll() is None:
+            _active_banner_proc.terminate()
         if mount_proc and mount_proc.poll() is None:
             mount_proc.terminate()
         unmount_drive()
@@ -410,7 +477,7 @@ def main():
     # Initial boot check: refresh if needed
     if not is_authenticated():
         print("[!] Credentials missing or expired. Starting interactive refresh...")
-        refresh_cookies()
+        ensure_authenticated()
 
     mount_proc = start_mount_process()
     time.sleep(3)  # Allow mount to initialize
@@ -428,7 +495,7 @@ def main():
                     "Security credentials revoked. Please sign in again to restore access.",
                     "critical"
                 )
-                refresh_cookies()
+                ensure_authenticated()
             mount_proc = start_mount_process()
             continue
 
@@ -443,7 +510,7 @@ def main():
             if mount_proc and mount_proc.poll() is None:
                 mount_proc.terminate()
             unmount_drive()
-            refresh_cookies()
+            ensure_authenticated()
             mount_proc = start_mount_process()
 
 
