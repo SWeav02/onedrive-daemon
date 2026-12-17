@@ -224,11 +224,38 @@ def is_authenticated() -> bool:
     return res.returncode == 0
 
 
+def get_configured_fedauth() -> str | None:
+    """Reads the currently configured FedAuth cookie value from rclone.conf, if any."""
+    if not RCLONE_CONF.exists():
+        return None
+    config = configparser.ConfigParser()
+    try:
+        config.read(RCLONE_CONF)
+        headers = config.get(REMOTE_NAME, "headers", fallback="")
+    except Exception:
+        return None
+    match = re.search(r'FedAuth=([^;"\s]+)', headers)
+    return match.group(1) if match else None
+
+
+def _is_cookie_valid(cookie: dict, now: float) -> bool:
+    """Returns True if a Playwright cookie dict is non-empty and not expired."""
+    if not cookie.get("value"):
+        return False
+    expires = cookie.get("expires", -1)
+    # Playwright uses -1 for session cookies and Unix seconds for persistent cookies
+    if expires and expires > 0 and expires <= now:
+        return False
+    return True
+
+
 def refresh_cookies():
-    """Opens browser context via Playwright, retrieves FedAuth/rtFa, and updates rclone.conf."""
+    """Opens browser context via Playwright, retrieves fresh FedAuth/rtFa, and updates rclone.conf."""
     send_notification("OneDrive Authentication Needed", "Opening sign-in window. Please approve your login / MFA prompt.", "critical")
     print("[*] Launching browser to refresh SharePoint cookies...")
 
+    previous_fedauth = get_configured_fedauth()
+    target_host = (urlparse(ONEDRIVE_URL).hostname or "").lower()
     fedauth = None
     rtfa = None
 
@@ -239,25 +266,42 @@ def refresh_cookies():
             user_data_dir=str(BROWSER_PROFILE),
             headless=False
         )
+        # Clear stale SharePoint auth cookies before navigating so we don't
+        # immediately re-read an expired/revoked token from the persistent profile.
+        context.clear_cookies(name="FedAuth")
+        context.clear_cookies(name="rtFa")
+
         page = context.new_page()
         page.goto(ONEDRIVE_URL)
 
         # Wait up to 3 minutes for user to finish SSO / MFA
         start_time = time.time()
         while time.time() - start_time < 180:
+            now = time.time()
             cookies = context.cookies()
-            cookie_dict = {c["name"]: c["value"] for c in cookies}
-            if "FedAuth" in cookie_dict:
-                fedauth = cookie_dict["FedAuth"]
-                rtfa = cookie_dict.get("rtFa", "")
+            fedauth_candidate = None
+            rtfa_candidate = ""
+            for c in cookies:
+                if not _is_cookie_valid(c, now):
+                    continue
+                domain = c.get("domain", "").lstrip(".").lower()
+                if target_host and not (target_host == domain or target_host.endswith(f".{domain}")):
+                    continue
+                if c["name"] == "FedAuth" and c["value"] != previous_fedauth:
+                    fedauth_candidate = c["value"]
+                elif c["name"] == "rtFa":
+                    rtfa_candidate = c["value"]
+            if fedauth_candidate:
+                fedauth = fedauth_candidate
+                rtfa = rtfa_candidate
                 break
             time.sleep(2)
 
         context.close()
 
     if not fedauth:
-        send_notification("OneDrive Login Failed", "Session timeout: FedAuth cookie was not acquired.", "critical")
-        raise RuntimeError("Failed to obtain FedAuth cookie within timeout.")
+        send_notification("OneDrive Login Failed", "Session timeout: fresh FedAuth cookie was not acquired.", "critical")
+        raise RuntimeError("Failed to obtain fresh FedAuth cookie within timeout.")
 
     # Write updated config to rclone.conf
     RCLONE_CONF.parent.mkdir(parents=True, exist_ok=True)
@@ -281,7 +325,6 @@ def refresh_cookies():
         config.write(f, space_around_delimiters=False)
 
     print("[+] Successfully updated rclone.conf with fresh session tokens.")
-    send_notification("OneDrive Connected", "Credentials successfully refreshed.", "normal")
 
 
 def ensure_rclone_vendor():
@@ -443,7 +486,11 @@ def ensure_authenticated():
     while not is_authenticated():
         try:
             refresh_cookies()
-            return
+            if is_authenticated():
+                send_notification("OneDrive Connected", "Credentials successfully refreshed.", "normal")
+                return
+            print("[!] Refreshed credentials were rejected by SharePoint. Retrying in 10 seconds...", file=sys.stderr)
+            time.sleep(10)
         except Exception as e:
             print(f"[!] Authentication refresh failed: {e}", file=sys.stderr)
             print("[*] Retrying authentication in 10 seconds...")
